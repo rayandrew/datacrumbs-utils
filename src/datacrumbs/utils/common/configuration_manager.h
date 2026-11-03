@@ -121,9 +121,8 @@ class ConfigurationManager {
   /// Read each send queue's doorbell record on every sweep and record when software moves it, so a
   /// trace splits "the WQE was published" from "the NIC sent it". Off by default.
   bool engine_doorbell_enabled{false};
-  // How often the engine module's own drain thread sweeps every bound CQ, in addition to the
-  // app's own doca_pe_progress calls. Microseconds. Left a raw uint here rather than a duration
-  // type, matching dpa_anchor_interval_s below.
+  // DATACRUMBS_ENGINE_DRAIN_US: least gap between two copies of a DPA ring. Microseconds. Left a
+  // raw uint here rather than a duration type, matching dpa_anchor_interval_s below.
   unsigned int engine_drain_us{100};
   // DATACRUMBS_ENGINE_CAPTURE_MODE, raw; the doca module parses "records" (default) or "aggregate",
   // the same way dpa_anchor_mode below is a string here and an enum in its own client module.

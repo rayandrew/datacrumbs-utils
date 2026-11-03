@@ -233,6 +233,10 @@ struct Cq {
   /// The host copy's allocation, apart from buf, which drain clears on a resize.
   unsigned char* dpa_buf = nullptr;
   unsigned dpa_copy_fails = 0;
+  /// mono_ns() at the last copy, so copies keep DATACRUMBS_ENGINE_DRAIN_US apart.
+  uint64_t dpa_copied_ns = 0;
+  /// The last copy found new entries, so a deferred copy keeps the scan worker awake.
+  bool dpa_busy = false;
 };
 Cq g_cq[kMaxCq];
 
@@ -1189,8 +1193,9 @@ void poll_doorbells() {
 }
 
 /// Sweep every ready CQ once. A sweep that finds the dereg hook mid-drain skips this tick; the
-/// next one picks up whatever is left.
-size_t sweep_all_cqs() {
+/// next one picks up whatever is left. A DPA ring copied less than engine_drain_us ago is left for
+/// a later tick, unless force, and sets *deferred if its last copy found work.
+size_t sweep_all_cqs(bool force, bool* deferred) {
   if (g_ring_pushing.test_and_set(std::memory_order_acquire)) {
     g_cq_sweep_skipped.fetch_add(1, std::memory_order_relaxed);
     return 0;
@@ -1211,6 +1216,12 @@ size_t sweep_all_cqs() {
     if (g_cq[i].state.load(std::memory_order_acquire) != kStateReady) continue;
     if (g_cq[i].buf == nullptr) continue;
     if (g_cq[i].dpa_proc != nullptr) {
+      const uint64_t now = mono_ns();
+      if (!force && now - g_cq[i].dpa_copied_ns < uint64_t{engine_drain_us()} * 1000) {
+        if (g_cq[i].dpa_busy) *deferred = true;
+        continue;
+      }
+      g_cq[i].dpa_copied_ns = now;
       // Retired mid-copy: the ring may already be another object's memory.
       if (!copy_dpa_ring(g_cq[i]) ||
           g_cq[i].state.load(std::memory_order_acquire) != kStateReady)
@@ -1219,6 +1230,7 @@ size_t sweep_all_cqs() {
     size_t n = 0;
     if (guarded_walk([i, &n] { n = drain(g_cq[i], i); })) {
       read += n;
+      g_cq[i].dpa_busy = n != 0;
     } else {
       g_cq[i].buf = nullptr;
       g_cq[i].state.store(kStateFree, std::memory_order_release);
@@ -1379,7 +1391,7 @@ namespace {
 /// One sweep tick: send queues first, so a submit is in the join table before its completion is
 /// read, then every completion ring. Nothing here formats: a 4096-entry ring wraps in 0.7 ms at
 /// line rate, and a sweep that also formatted fell a lap behind and stopped reading for good.
-size_t sweep_tick() {
+size_t sweep_tick(bool force, bool* deferred) {
   // A library that installs its own SIGSEGV handler after ours (UCX at MPI_Init) would leave
   // every walk unguarded. One sigaction read every so many ticks puts ours back in front.
   static std::atomic<unsigned> ticks{0};
@@ -1402,7 +1414,7 @@ size_t sweep_tick() {
       g_ring_pushing.clear(std::memory_order_release);
     }
   }
-  return sweep_all_cqs();
+  return sweep_all_cqs(force, deferred);
 }
 
 /// One format tick: turn the raw ring into records or tallies, and close aggregate windows.
@@ -1537,6 +1549,8 @@ bool bind_dpa_cq(void* ctx, const uint8_t* cmd, uint32_t umem_id, void* obj) {
     g_cq[c].daddr = p->heap_base + off;
     g_cq[c].dpa_buf = buf;
     g_cq[c].dpa_copy_fails = 0;
+    g_cq[c].dpa_copied_ns = 0;
+    g_cq[c].dpa_busy = false;
     g_cq[c].obj = obj;
     g_cq[c].state.store(kStateReady, std::memory_order_release);
     g_dpa_cq.fetch_add(1, std::memory_order_relaxed);
@@ -2005,7 +2019,11 @@ void datacrumbs::client::doca::init() {
   if (doorbell_enabled() && sink() != nullptr)
     g_doorbell_site = sink()->site("doorbell", DC_CAT, DC_TYPE, "engine_hwts");
   auto& bg = datacrumbs::client::Background::get();
-  g_sweep_task = bg.add_scan([] { return sweep_tick() != 0; });
+  // A deferred DPA ring keeps the worker awake, since its idle sleep is longer than the gap.
+  g_sweep_task = bg.add_scan([] {
+    bool deferred = false;
+    return sweep_tick(false, &deferred) != 0 || deferred;
+  });
   g_format_task = bg.add_write([] { return format_tick(); });
 }
 
@@ -2013,7 +2031,8 @@ void datacrumbs::client::doca::drain_for_exit() {
   if (g_sweep_task == nullptr) return;
   datacrumbs::client::TracerThread mark;
   datacrumbs::utils::doca_walk::install();
-  sweep_tick();
+  bool deferred = false;
+  sweep_tick(true, &deferred);
   while (drain_ring()) {
   }
   format_tick(/*force_emit=*/true);
@@ -2030,7 +2049,8 @@ void datacrumbs::client::doca::fini() {
     datacrumbs::client::TracerThread mark;
     // The last sweep runs at exit, where the app's buffers are being freed.
     datacrumbs::utils::doca_walk::install();
-    sweep_tick();
+    bool deferred = false;
+    sweep_tick(true, &deferred);
     // One tick drains kDrainPerTick; a program that exits right after its loop leaves more.
     while (drain_ring()) {
     }

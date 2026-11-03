@@ -60,9 +60,7 @@
 #define DATACRUMBS_ENV_ENGINE_SCAN_CACHE "DATACRUMBS_ENGINE_SCAN_CACHE"
 #define DATACRUMBS_ENV_ENGINE_SKIP_IDLE "DATACRUMBS_ENGINE_SKIP_IDLE"
 #define DATACRUMBS_ENV_ENGINE_DOORBELL "DATACRUMBS_ENGINE_DOORBELL"
-// Timer drain: how often a dedicated thread sweeps every bound CQ, independent of the app's own
-// doca_pe_progress calls. Microseconds, since 100us is well under the millisecond scale the shared
-// telemetry interval uses elsewhere.
+// Least gap between two copies of a DPA-native completion ring, in microseconds.
 #define DATACRUMBS_ENV_ENGINE_DRAIN_US "DATACRUMBS_ENGINE_DRAIN_US"
 // records (default) keeps one JSON line per completion; aggregate rolls it into per-CQ
 // per-window counters, using the shared ENABLE_AGGREGATION / AGGREGATION_TYPE pair. That pair

@@ -554,6 +554,86 @@ static int do_exchange(int fd, struct sockaddr_in6* peer, uint32_t seq, int64_t*
   return 0;
 }
 
+// A stale send stamp or a queued packet lengthens one leg, which reads as offset. Both also
+// lengthen the round trip, so a burst's shortest round trip is its cleanest sample.
+#define BURST 8
+
+static int burst_exchange(int fd, struct sockaddr_in6* peer, uint32_t* seq, int64_t* offset_out,
+                          int64_t* delay_out, uint64_t* ta_s_out) {
+  int got = 0;
+  for (int i = 0; i < BURST; i++) {
+    int64_t off, dly;
+    uint64_t ta_s;
+    if (do_exchange(fd, peer, (*seq)++, &off, &dly, &ta_s) != 0) continue;
+    if (!got || dly < *delay_out) {
+      *offset_out = off;
+      *delay_out = dly;
+      *ta_s_out = ta_s;
+    }
+    got = 1;
+  }
+  return got ? 0 : -1;
+}
+
+static double median_of(double* v, int n) {
+  for (int i = 1; i < n; i++)
+    for (int j = i; j > 0 && v[j - 1] > v[j]; j--) {
+      const double t = v[j];
+      v[j] = v[j - 1];
+      v[j - 1] = t;
+    }
+  return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+static int ls_fit(const double* x, const double* y, const int* keep, int n, double* a, double* b) {
+  double sx = 0, sy = 0, sxx = 0, sxy = 0;
+  int k = 0;
+  for (int i = 0; i < n; i++) {
+    if (!keep[i]) continue;
+    sx += x[i];
+    sy += y[i];
+    sxx += x[i] * x[i];
+    sxy += x[i] * y[i];
+    k++;
+  }
+  const double denom = k * sxx - sx * sx;
+  *b = denom != 0 ? (k * sxy - sx * sy) / denom : 0;
+  *a = k ? (sy - *b * sx) / k : 0;
+  return k;
+}
+
+// Least squares, then again without the samples far off the first line: one bad sample in a
+// window of 16 otherwise tilts the line, and the reader runs the line up to a cadence ahead.
+// The floor keeps a quiet window from cutting its own scatter. Returns the samples kept.
+#define FIT_MIN_CUT_NS 100.0
+
+static int robust_fit(const double* x, const double* y, int n, double* a, double* b,
+                      double* rms) {
+  int keep[n];
+  double r[n];
+  for (int i = 0; i < n; i++) keep[i] = 1;
+  ls_fit(x, y, keep, n, a, b);
+  for (int i = 0; i < n; i++) r[i] = __builtin_fabs(y[i] - (*a + *b * x[i]));
+  double sorted[n];
+  for (int i = 0; i < n; i++) sorted[i] = r[i];
+  double cut = 4 * 1.4826 * median_of(sorted, n);
+  if (cut < FIT_MIN_CUT_NS) cut = FIT_MIN_CUT_NS;
+  for (int i = 0; i < n; i++) keep[i] = r[i] <= cut;
+  int k = ls_fit(x, y, keep, n, a, b);
+  if (k < 2) {
+    for (int i = 0; i < n; i++) keep[i] = 1;
+    k = ls_fit(x, y, keep, n, a, b);
+  }
+  double var = 0;
+  for (int i = 0; i < n; i++) {
+    if (!keep[i]) continue;
+    const double e = y[i] - (*a + *b * x[i]);
+    var += e * e;
+  }
+  *rms = k ? __builtin_sqrt(var / k) : 0;
+  return k;
+}
+
 // Map (create) the seqlock snapshot file the server reads. Returns NULL on error.
 static struct dc_timesync_snapshot* map_snapshot(const char* path) {
   int fd = open(path, O_RDWR | O_CREAT, 0644);
@@ -621,6 +701,10 @@ static void publish(struct dc_timesync_snapshot* s, const struct dc_timesync_sna
   s->raw_skew_ppb = v->raw_skew_ppb;
   s->raw_bracket_ns = v->raw_bracket_ns;
   s->raw_rejected = v->raw_rejected;
+  s->sample_phc_ns = v->sample_phc_ns;
+  s->sample_offset_ns = v->sample_offset_ns;
+  s->sample_delay_ns = v->sample_delay_ns;
+  s->fit_kept = v->fit_kept;
   s->raw_clock_info_valid = v->raw_clock_info_valid;
   s->raw_clock_info_updated_mono_ns = v->raw_clock_info_updated_mono_ns;
   s->raw_clock_info_nsec = v->raw_clock_info_nsec;
@@ -671,6 +755,8 @@ int main(int argc, char** argv) {
     printf("  raw fit: valid=%u anchor=%lld raw_to_synced=%lld ns skew=%lld ppb\n", shm->raw_valid,
            (long long)shm->raw_anchor_ns, (long long)shm->raw_to_synced_ns,
            (long long)shm->raw_skew_ppb);
+    printf("  last sample: offset=%lld ns delay=%lld ns  fit kept %u\n",
+           (long long)shm->sample_offset_ns, (long long)shm->sample_delay_ns, shm->fit_kept);
     printf(
         "  raw clock_info: valid=%u age=%lldms nsec=%llu last_cycles=%llu mult=%u shift=%u "
         "mask=%#llx\n",
@@ -766,9 +852,9 @@ int main(int argc, char** argv) {
     int wn = 0, wi = 0;
     uint32_t seq = 0, warm = 1;
     for (;;) {
-      int64_t off, dly;
-      uint64_t ta_s;
-      if (do_exchange(fd, &peer, seq++, &off, &dly, &ta_s) == 0 && !warm) {
+      int64_t off = 0, dly = 0;
+      uint64_t ta_s = 0;
+      if (burst_exchange(fd, &peer, &seq, &off, &dly, &ta_s) == 0 && !warm) {
         win_phc[wi] = ta_s;
         win_off[wi] = off;
         wi = (wi + 1) % WIN;
@@ -776,26 +862,14 @@ int main(int argc, char** argv) {
         if (wn >= 2) {
           int base = (wi + WIN - wn) % WIN;  // oldest sample
           uint64_t t0 = win_phc[base];
-          double sx = 0, sy = 0, sxx = 0, sxy = 0;
+          double xs[WIN], ys[WIN];
           for (int j = 0; j < wn; j++) {
             int idx = (base + j) % WIN;
-            double x = (double)((int64_t)(win_phc[idx] - t0)) / 1e9;
-            double y = (double)win_off[idx];
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            sxy += x * y;
+            xs[j] = (double)((int64_t)(win_phc[idx] - t0)) / 1e9;
+            ys[j] = (double)win_off[idx];
           }
-          double denom = wn * sxx - sx * sx;
-          double b = denom != 0 ? (wn * sxy - sx * sy) / denom : 0;
-          double a = (sy - b * sx) / wn;
-          double var = 0;
-          for (int j = 0; j < wn; j++) {
-            int idx = (base + j) % WIN;
-            double x = (double)((int64_t)(win_phc[idx] - t0)) / 1e9;
-            double e = (double)win_off[idx] - (a + b * x);
-            var += e * e;
-          }
+          double a, b, rms;
+          const int kept = robust_fit(xs, ys, wn, &a, &b, &rms);
           uint64_t phc2 = 0;
           const uint64_t br_mono = mono_ns();
           int64_t br = phc_mono_offset(phc, &phc2);
@@ -808,7 +882,11 @@ int main(int argc, char** argv) {
           v.offset_ns = (int64_t)a;  // local->ref offset at anchor t0
           v.skew_ppb = (int64_t)b;   // ns per second
           v.updated_mono_ns = mono_ns();
-          v.residual_rms_ns = __builtin_sqrt(var / wn);
+          v.residual_rms_ns = rms;
+          v.sample_phc_ns = (int64_t)ta_s;
+          v.sample_offset_ns = off;
+          v.sample_delay_ns = dly;
+          v.fit_kept = (uint32_t)kept;
           fill_clock_registry(&v, phc);
           maybe_refresh_clock_info(mono_ns());
           uint64_t raw_phc = 0;
@@ -818,7 +896,7 @@ int main(int argc, char** argv) {
           publish(shm, &v);
         }
       }
-      warm = 0;  // discard only the very first (cold-start) exchange
+      warm = 0;  // discard only the very first (cold-start) burst
       // Serve peers while idle instead of sleeping blind. With only the reference answering, the
       // topology is a star: it has no cycles, so loop-closure checks are impossible, and those are
       // the only way to bound path asymmetry (a two-way exchange cannot separate it from offset).

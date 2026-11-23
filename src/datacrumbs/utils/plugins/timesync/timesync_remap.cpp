@@ -69,6 +69,11 @@ void sample_clock_domain(const datacrumbs::PluginEmit& emit) {
     (*args)["clock.skew_ppb"] = static_cast<double>(fit.skew_ppb);
     (*args)["clock.self_id"] = static_cast<unsigned long long>(fit.self_id);
     (*args)["clock.ref_id"] = static_cast<unsigned long long>(fit.ref_id);
+    (*args)["clock.sample_phc_ns"] =
+        static_cast<unsigned long long>(std::max<int64_t>(0, fit.sample_phc_ns));
+    (*args)["clock.sample_offset_ns"] = static_cast<double>(fit.sample_offset_ns);
+    (*args)["clock.sample_delay_ns"] = static_cast<double>(fit.sample_delay_ns);
+    (*args)["clock.fit_kept"] = static_cast<unsigned long long>(fit.fit_kept);
   } else {
     (*args)["clock.valid"] = 0ull;
   }

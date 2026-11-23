@@ -134,12 +134,18 @@ class Reader {
     int64_t skew_ppb = 0;
     uint32_t self_id = 0;
     uint32_t ref_id = 0;
+    int64_t sample_phc_ns = 0;
+    int64_t sample_offset_ns = 0;
+    int64_t sample_delay_ns = 0;
+    uint32_t fit_kept = 0;
   };
   bool mono_fit(MonoFit* out) const {
     dc_timesync_snapshot s;
     if (!read(&s) || !s.valid) return false;
-    *out = MonoFit{s.bridge_mono_to_phc_ns, s.bridge_mono_ns, s.bridge_skew_ppb, s.anchor_phc_ns,
-                   s.offset_ns,            s.skew_ppb,        s.self_id,          s.ref_id};
+    *out = MonoFit{s.bridge_mono_to_phc_ns, s.bridge_mono_ns,   s.bridge_skew_ppb,
+                   s.anchor_phc_ns,         s.offset_ns,        s.skew_ppb,
+                   s.self_id,               s.ref_id,           s.sample_phc_ns,
+                   s.sample_offset_ns,      s.sample_delay_ns,  s.fit_kept};
     return true;
   }
 

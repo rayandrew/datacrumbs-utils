@@ -266,6 +266,10 @@ std::atomic<int> g_rq_top{0};
 std::atomic<int> g_rq_readers{0};
 std::atomic<uint64_t> g_rq_bound{0};
 std::atomic<uint64_t> g_rq_unbound{0};
+/// A QP named on a shared receive queue that already had one: stamps then carry the last QP only.
+std::atomic<uint64_t> g_rq_shared{0};
+/// Receive-post stamps with no QP yet: posts made before the QP that shares the queue was created.
+std::atomic<uint64_t> g_rq_no_qp{0};
 std::atomic<uint64_t> g_doorbell_qp{0};
 std::atomic<uint64_t> g_doorbell_unbound{0};
 std::atomic<uint64_t> g_doorbells{0};
@@ -1352,6 +1356,8 @@ void recv_post_stamps() {
     if (q.state.load(std::memory_order_seq_cst) != kStateReady) continue;
     const uint32_t v = datacrumbs::utils::doca_qp::be32(q.dbr) & 0xffffu;
     const uint32_t old = q.seen.exchange(v, std::memory_order_relaxed);
+    if (old != v && q.qpn.load(std::memory_order_relaxed) == 0)
+      g_rq_no_qp.fetch_add(1, std::memory_order_relaxed);
     if (old != v)
       push_stamp(StampKind::kRecvPost, q.qpn.load(std::memory_order_relaxed), q.srq,
                  static_cast<uint16_t>(v),
@@ -1477,7 +1483,7 @@ void emit_health() {
       R"("health.walk_fault":%llu,"health.walk_guard":%d,)"
       R"("health.doorbell_qp":%llu,"health.doorbell_unbound":%llu,"health.doorbells":%llu,)"
       R"("health.poll_dropped":%llu,"health.rq_bound":%llu,"health.rq_unbound":%llu,)"
-      R"("tool":"engine_hwts"}})"
+      R"("health.rq_shared":%llu,"health.rq_no_qp":%llu,"tool":"engine_hwts"}})"
       "\n",
       static_cast<unsigned long long>(s->next_id()),
       static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
@@ -1507,7 +1513,9 @@ void emit_health() {
       static_cast<unsigned long long>(g_doorbells.load()),
       static_cast<unsigned long long>(g_poll_dropped.load()),
       static_cast<unsigned long long>(g_rq_bound.load()),
-      static_cast<unsigned long long>(g_rq_unbound.load()));
+      static_cast<unsigned long long>(g_rq_unbound.load()),
+      static_cast<unsigned long long>(g_rq_shared.load()),
+      static_cast<unsigned long long>(g_rq_no_qp.load()));
   if (n > 0) s->write(line, static_cast<std::size_t>(n));
 }
 
@@ -1883,8 +1891,9 @@ void bind_qp_rq(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, si
   if (q::shared_rq(cmd, inlen, &srq)) {
     for (int r = 0; r < kMaxQp; ++r)
       if (g_rq[r].state.load(std::memory_order_acquire) == kStateReady && g_rq[r].ctx == ctx &&
-          g_rq[r].srq == srq)
-        g_rq[r].qpn.store(qpn, std::memory_order_relaxed);
+          g_rq[r].srq == srq &&
+          g_rq[r].qpn.exchange(qpn, std::memory_order_relaxed) != 0)
+        g_rq_shared.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   q::Dbr d{};

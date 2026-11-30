@@ -20,6 +20,7 @@
 #include <datacrumbs/utils/common/background.h>
 #include <datacrumbs/utils/common/clock.h>
 #include <datacrumbs/utils/client/doca/cq_lap.h>
+#include <datacrumbs/utils/client/doca/qp_cmd.h>
 #include <datacrumbs/utils/client/doca/walk_guard.h>
 #include <datacrumbs/utils/common/configuration_manager.h>
 #include <datacrumbs/utils/common/constants.h>
@@ -67,13 +68,6 @@ constexpr size_t kWqeBasicSize = 64;
 constexpr size_t kPage = 4096;
 constexpr size_t kQpSndDbrOffset = 4;
 constexpr size_t kCreateQpOutQpnOffset = 0x08;
-// INIT2RTR_QP input: the QP being connected, and in its QP context the peer QP and how often the
-// requester asks for an acknowledgement. A send completion is written when its acknowledgement
-// returns, so a coarse ack frequency moves send completions later than the receive they answer.
-constexpr uint16_t kInit2RtrQp = 0x0503;
-constexpr size_t kModQpnOffset = 0x08;
-constexpr size_t kModRemoteQpnOffset = 0x2c;
-constexpr size_t kModAckReqFreqOffset = 0x88;  // high nibble
 constexpr size_t kCqeSize = 64;
 constexpr size_t kTsOffset = 0x30;  // 64-bit hardware timestamp
 constexpr size_t kImmOffset = 0x24;  // imm_inval_pkey of struct mlx5_cqe64
@@ -252,6 +246,25 @@ struct Qp {
 };
 constexpr int kMaxQp = 64;
 Qp g_qp[kMaxQp];
+
+/// A receive queue whose doorbell record the submit hook reads, located from CREATE_QP's own
+/// dbr_umem_id and dbr_addr.
+struct Rq {
+  std::atomic<int> state{kStateFree};
+  uint32_t qpn = 0;
+  uint32_t umem_id = 0;
+  void* ctx = nullptr;
+  const unsigned char* dbr = nullptr;
+  std::atomic<uint32_t> seen{0};
+};
+Rq g_rq[kMaxQp];
+/// One past the highest slot ever claimed, so the submit hook reads only that far.
+std::atomic<int> g_rq_top{0};
+/// Submit hooks inside a read of some receive doorbell. A deregistration waits for zero after
+/// retiring its queues, so no hook reads a record whose memory is being freed.
+std::atomic<int> g_rq_readers{0};
+std::atomic<uint64_t> g_rq_bound{0};
+std::atomic<uint64_t> g_rq_unbound{0};
 std::atomic<uint64_t> g_doorbell_qp{0};
 std::atomic<uint64_t> g_doorbell_unbound{0};
 std::atomic<uint64_t> g_doorbells{0};
@@ -982,7 +995,7 @@ void emit_from_raw(const RawCqe& r) {
   const auto absent_on_axis = static_cast<unsigned long long>(
       joined && req.absent_ns != 0 ? s->clock().remap(req.absent_ns) / DATACRUMBS_TIME_DIVISOR_NS
                                    : 0);
-  char line[704];
+  char line[768];
   const int n = std::snprintf(
       line, sizeof(line),
       // The engine reports when an operation finished and never when it started. A joined submit
@@ -990,7 +1003,7 @@ void emit_from_raw(const RawCqe& r) {
       // did not: COMPLETE with a zero duration would draw as a zero-width box and hide the
       // difference between instantaneous and unknown.
       R"({"id":%llu,"name":"%s","cat":")" DC_CAT R"(","type":")" DC_TYPE
-      R"(","pid":%ld,"tid":%d,"ts":%llu,"dur":%llu,"ph":%u,"args":{"hhash":"%s","cqe.clock":"%s","cqe.phc":%d,"cqe.bytes":%u,"cqe.imm":%u,"cqe.opcode":%u,"cqe.class":"%s","cqe.cq":%d,"engine.op":"%s","engine.src_len":%llu,"engine.dst_len":%llu,"cqe.submit_delta_ns":%lld,"cqe.hw_ns":%llu,"cqe.dev_ns":%llu,"cqe.join":"%s","mlx5.opcode":"%s","mlx5.opcode_raw":%u,"cqe.qpn":%u,"cqe.sop":%u,"cqe.dpa":%d,"cqe.seen_ns":%llu,"cqe.absent_ns":%llu,"tool":"engine_hwts"}})"
+      R"(","pid":%ld,"tid":%d,"ts":%llu,"dur":%llu,"ph":%u,"args":{"hhash":"%s","cqe.clock":"%s","cqe.phc":%d,"cqe.bytes":%u,"cqe.imm":%u,"cqe.opcode":%u,"cqe.class":"%s","cqe.cq":%d,"engine.op":"%s","engine.src_len":%llu,"engine.dst_len":%llu,"cqe.submit_delta_ns":%lld,"cqe.hw_ns":%llu,"cqe.dev_ns":%llu,"cqe.join":"%s","mlx5.opcode":"%s","mlx5.opcode_raw":%u,"cqe.qpn":%u,"cqe.wqe":%u,"cqe.sop":%u,"cqe.dpa":%d,"cqe.seen_ns":%llu,"cqe.absent_ns":%llu,"tool":"engine_hwts"}})"
       "\n",
       static_cast<unsigned long long>(s->next_id()), record_name,
       static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
@@ -999,7 +1012,7 @@ void emit_from_raw(const RawCqe& r) {
       r.imm(), opcode, klass, cq_idx, namebuf, static_cast<unsigned long long>(req.src_len),
       static_cast<unsigned long long>(req.dst_len), submit_delta,
       static_cast<unsigned long long>(ref), static_cast<unsigned long long>(r.dev_ns), join_state, opcode_name, opcode_raw, qpn,
-      static_cast<unsigned>(r.sop()), dpa ? 1 : 0, seen_on_axis, absent_on_axis);
+      static_cast<unsigned>(wqe_counter), static_cast<unsigned>(r.sop()), dpa ? 1 : 0, seen_on_axis, absent_on_axis);
   if (n > 0) {
     s->write(line, static_cast<std::size_t>(n));
     g_emitted.fetch_add(1, std::memory_order_relaxed);
@@ -1254,15 +1267,25 @@ size_t sweep_all_cqs(bool force, bool* deferred) {
 constexpr unsigned kDrainPerTick = 4096;
 uint64_t g_last_health_ns = 0;
 
-/// One poll stamp: the first doca_pe_progress entry after a submit ("first") or the return of a
-/// doca_pe_progress call that handled an event ("win"). `submits` is the thread's submit count at
-/// that moment, so the reader can tie a stamp to the submit it follows.
+enum class StampKind : uint8_t {
+  kFirst,     ///< the first doca_pe_progress entry after a submit
+  kWin,       ///< the return of a doca_pe_progress call that handled an event
+  kRecvPost,  ///< a submit that moved a receive queue's doorbell counter
+};
+
+/// One stamp from the application's thread. `submits` is the thread's submit count at that
+/// moment, so the reader can tie a stamp to the submit it follows. A receive post carries its queue
+/// pair and the counter after it: the receive completion whose wqe counter is `rq - 1` consumed the
+/// entry this post wrote last.
 struct PollStamp {
   uint64_t ns;
   uint64_t submits;
   int32_t pid;
   int32_t tid;
-  uint8_t win;
+  uint32_t qpn;
+  uint16_t rq;
+  uint16_t posted;
+  StampKind kind;
 };
 
 constexpr size_t kPollCap = 1u << 16;  // power of two: required by the index math below
@@ -1301,13 +1324,36 @@ PollRing g_poll_ring;
 std::atomic<uint64_t> g_poll_dropped{0};
 /// Set once in init(): stamps are records, so only RECORDS mode writes them.
 bool g_poll_stamps = false;
+bool g_recv_stamps = false;
 thread_local uint64_t tl_submits = 0;
 thread_local bool tl_armed = false;
 
-void poll_stamp(bool win) {
+void push_stamp(StampKind kind, uint32_t qpn = 0, uint16_t rq = 0, uint16_t posted = 0) {
   const PollStamp p{mono_ns(), tl_submits, static_cast<int32_t>(datacrumbs::client::self_pid()),
-                    static_cast<int32_t>(tid()), static_cast<uint8_t>(win ? 1 : 0)};
+                    static_cast<int32_t>(tid()), qpn, rq, posted, kind};
   if (!g_poll_ring.push(p)) g_poll_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
+void poll_stamp(bool win) {
+  push_stamp(win ? StampKind::kWin : StampKind::kFirst);
+}
+
+/// After a submit: a stamp per receive queue whose doorbell counter moved. Which queue the task
+/// went to is not in hand here, so every bound queue is read; a process has a few.
+void recv_post_stamps() {
+  const int top = g_rq_top.load(std::memory_order_acquire);
+  if (top == 0) return;
+  g_rq_readers.fetch_add(1, std::memory_order_seq_cst);
+  for (int i = 0; i < top; ++i) {
+    Rq& q = g_rq[i];
+    if (q.state.load(std::memory_order_seq_cst) != kStateReady) continue;
+    const uint32_t v = datacrumbs::utils::doca_qp::be32(q.dbr) & 0xffffu;
+    const uint32_t old = q.seen.exchange(v, std::memory_order_relaxed);
+    if (old != v)
+      push_stamp(StampKind::kRecvPost, q.qpn, static_cast<uint16_t>(v),
+                 datacrumbs::utils::doca_qp::rq_posted(old, v));
+  }
+  g_rq_readers.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 /// Only the ring's one consumer calls this: it runs under g_ring_draining.
@@ -1320,6 +1366,20 @@ unsigned drain_poll_ring() {
     if (s == nullptr) continue;
     const uint64_t ts = s->clock().remap(p.ns) / DATACRUMBS_TIME_DIVISOR_NS;
     char line[384];
+    if (p.kind == StampKind::kRecvPost) {
+      const int len = std::snprintf(
+          line, sizeof(line),
+          R"({"id":%llu,"name":"doca_recv_post","cat":")" DC_CAT R"(","type":")" DC_TYPE
+          R"(","pid":%d,"tid":%d,"ts":%llu,"dur":0,"ph":2,"args":{"hhash":"%s","devx.qp":%u,)"
+          R"("rq.counter":%u,"rq.posted":%u,"poll.submits":%llu,"tool":"engine_hwts"}})"
+          "\n",
+          static_cast<unsigned long long>(s->next_id()), p.pid, p.tid,
+          static_cast<unsigned long long>(ts), s->hhash().c_str(), p.qpn,
+          static_cast<unsigned>(p.rq), static_cast<unsigned>(p.posted),
+          static_cast<unsigned long long>(p.submits));
+      if (len > 0) s->write(line, static_cast<std::size_t>(len));
+      continue;
+    }
     const int len = std::snprintf(
         line, sizeof(line),
         R"({"id":%llu,"name":"doca_pe_progress","cat":")" DC_CAT R"(","type":")" DC_TYPE
@@ -1327,7 +1387,8 @@ unsigned drain_poll_ring() {
         R"("poll.submits":%llu,"tool":"engine_hwts"}})"
         "\n",
         static_cast<unsigned long long>(s->next_id()), p.pid, p.tid,
-        static_cast<unsigned long long>(ts), s->hhash().c_str(), p.win ? "win" : "first",
+        static_cast<unsigned long long>(ts), s->hhash().c_str(),
+        p.kind == StampKind::kWin ? "win" : "first",
         static_cast<unsigned long long>(p.submits));
     if (len > 0) s->write(line, static_cast<std::size_t>(len));
   }
@@ -1410,7 +1471,8 @@ void emit_health() {
       R"("health.dpa_cq":%llu,"health.dpa_copy_fail":%llu,"health.dpa_unbound":%llu,)"
       R"("health.walk_fault":%llu,"health.walk_guard":%d,)"
       R"("health.doorbell_qp":%llu,"health.doorbell_unbound":%llu,"health.doorbells":%llu,)"
-      R"("health.poll_dropped":%llu,"tool":"engine_hwts"}})"
+      R"("health.poll_dropped":%llu,"health.rq_bound":%llu,"health.rq_unbound":%llu,)"
+      R"("tool":"engine_hwts"}})"
       "\n",
       static_cast<unsigned long long>(s->next_id()),
       static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
@@ -1438,7 +1500,9 @@ void emit_health() {
       static_cast<unsigned long long>(g_doorbell_qp.load()),
       static_cast<unsigned long long>(g_doorbell_unbound.load()),
       static_cast<unsigned long long>(g_doorbells.load()),
-      static_cast<unsigned long long>(g_poll_dropped.load()));
+      static_cast<unsigned long long>(g_poll_dropped.load()),
+      static_cast<unsigned long long>(g_rq_bound.load()),
+      static_cast<unsigned long long>(g_rq_unbound.load()));
   if (n > 0) s->write(line, static_cast<std::size_t>(n));
 }
 
@@ -1768,6 +1832,45 @@ void bind_qp_doorbell(void* ctx, const uint8_t* cmd, size_t inlen, const void* o
   g_doorbell_unbound.fetch_add(1, std::memory_order_relaxed);
 }
 
+/// Bind a new QP's receive doorbell record for the submit hook. A doorbell outside a registered
+/// buffer, or a QP with no receive queue of its own, gets no receive stamps.
+void bind_qp_rq(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, size_t outlen) {
+  namespace q = datacrumbs::utils::doca_qp;
+  q::Dbr d{};
+  if (!q::parse_dbr(cmd, inlen, &d) || !d.has_rq || out == nullptr ||
+      outlen < kCreateQpOutQpnOffset + 4)
+    return;
+  int match = -1;
+  for (int i = 0; i < kMaxUmem; ++i) {
+    if (g_umem[i].state.load(std::memory_order_acquire) != kStateReady) continue;
+    if (g_umem[i].ctx == ctx && g_umem[i].id == d.umem_id && g_umem[i].addr != nullptr) match = i;
+  }
+  if (stats_enabled())
+    DC_LOG_INFO("[doca_engine] qp receive doorbell: umem %u offset %llu, %s", d.umem_id,
+                static_cast<unsigned long long>(d.offset), match >= 0 ? "bound" : "not tracked");
+  if (match < 0 || d.offset + 4 > g_umem[match].size) {
+    g_rq_unbound.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  for (int r = 0; r < kMaxQp; ++r) {
+    int expect = kStateFree;
+    if (!g_rq[r].state.compare_exchange_strong(expect, kStateClaimed, std::memory_order_acquire))
+      continue;
+    g_rq[r].qpn = q::be32(static_cast<const uint8_t*>(out) + kCreateQpOutQpnOffset) & 0xffffffu;
+    g_rq[r].umem_id = d.umem_id;
+    g_rq[r].ctx = ctx;
+    g_rq[r].dbr = static_cast<const unsigned char*>(g_umem[match].addr) + d.offset;
+    g_rq[r].seen.store(q::be32(g_rq[r].dbr) & 0xffffu, std::memory_order_relaxed);
+    g_rq[r].state.store(kStateReady, std::memory_order_seq_cst);
+    int top = g_rq_top.load(std::memory_order_relaxed);
+    while (top < r + 1 && !g_rq_top.compare_exchange_weak(top, r + 1, std::memory_order_release)) {
+    }
+    g_rq_bound.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  g_rq_unbound.fetch_add(1, std::memory_order_relaxed);
+}
+
 void* obj_create_wrap(void* ctx, const void* in, size_t inlen, void* out, size_t outlen) {
   auto real = reinterpret_cast<void* (*)(void*, const void*, size_t, void*, size_t)>(
       gotcha_get_wrappee(g_h_obj_create));
@@ -1780,6 +1883,7 @@ void* obj_create_wrap(void* ctx, const void* in, size_t inlen, void* out, size_t
   const uint8_t* cmd = static_cast<const uint8_t*>(in);
   if (static_cast<uint16_t>((cmd[0] << 8) | cmd[1]) == kCreateQp) {
     if (r != nullptr) bind_qp_doorbell(ctx, cmd, inlen, out, outlen);
+    if (r != nullptr && g_recv_stamps) bind_qp_rq(ctx, cmd, inlen, out, outlen);
     return r;
   }
   if (static_cast<uint16_t>((cmd[0] << 8) | cmd[1]) != kCreateCq) return r;
@@ -1883,6 +1987,12 @@ int umem_dereg_wrap(void* umem) {
       if (g_qp[q].state.load(std::memory_order_acquire) == kStateReady &&
           g_qp[q].umem_id == g_umem[i].id)
         g_qp[q].state.store(kStateFree, std::memory_order_release);
+    for (int q = 0; q < kMaxQp; ++q)
+      if (g_rq[q].state.load(std::memory_order_acquire) == kStateReady &&
+          g_rq[q].ctx == g_umem[i].ctx && g_rq[q].umem_id == g_umem[i].id)
+        g_rq[q].state.store(kStateFree, std::memory_order_seq_cst);
+    while (g_rq_readers.load(std::memory_order_seq_cst) != 0) {
+    }
     g_umem[i].addr = nullptr;
     g_umem[i].state.store(kStateFree, std::memory_order_release);
     g_ring_pushing.clear(std::memory_order_release);
@@ -2032,13 +2142,15 @@ int task_submit_wrap(void* task) {
     ++tl_submits;
     tl_armed = true;
   }
+  if (r == 0 && g_recv_stamps) recv_post_stamps();
   return r;
 }
 
 /// The local-to-remote queue pair, as the ibverbs module's qp_connect records it. A completion
 /// carries only its local QP number, so this is what pairs a send on one node with its receive on
 /// the other.
-static void emit_qp_connect(uint32_t qp, uint32_t dest_qp, unsigned log_ack_req_freq) {
+/// min_rnr_timer is this receiver's RNR code, sent to the peer in every RNR NAK.
+static void emit_qp_connect(const datacrumbs::utils::doca_qp::Rtr& c) {
   datacrumbs::client::PfwSink* s = sink();
   if (s == nullptr) return;
   const uint64_t ts = s->clock().remap(mono_ns()) / DATACRUMBS_TIME_DIVISOR_NS;
@@ -2047,11 +2159,33 @@ static void emit_qp_connect(uint32_t qp, uint32_t dest_qp, unsigned log_ack_req_
       line, sizeof(line),
       R"({"id":%llu,"name":"qp_connect","cat":")" DC_CAT R"(","type":")" DC_TYPE
       R"(","pid":%ld,"tid":%d,"ts":%llu,"dur":0,"ph":2,"args":{"hhash":"%s","devx.qp":%u,)"
-      R"("devx.dest_qp":%u,"devx.log_ack_req_freq":%u,"tool":"engine_hwts"}})"
+      R"("devx.dest_qp":%u,"devx.log_ack_req_freq":%u,"devx.min_rnr_timer":%u,)"
+      R"("tool":"engine_hwts"}})"
       "\n",
       static_cast<unsigned long long>(s->next_id()),
       static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
-      static_cast<unsigned long long>(ts), s->hhash().c_str(), qp, dest_qp, log_ack_req_freq);
+      static_cast<unsigned long long>(ts), s->hhash().c_str(), c.qpn, c.dest_qp,
+      c.log_ack_req_freq, c.min_rnr_timer);
+  if (n > 0) s->write(line, static_cast<std::size_t>(n));
+}
+
+/// The requester's side of the same queue pair: how long it waits for an acknowledgement before
+/// sending again, and how often it retries after a timeout or an RNR NAK.
+static void emit_qp_rts(const datacrumbs::utils::doca_qp::Rts& c) {
+  datacrumbs::client::PfwSink* s = sink();
+  if (s == nullptr) return;
+  const uint64_t ts = s->clock().remap(mono_ns()) / DATACRUMBS_TIME_DIVISOR_NS;
+  char line[512];
+  const int n = std::snprintf(
+      line, sizeof(line),
+      R"({"id":%llu,"name":"qp_rts","cat":")" DC_CAT R"(","type":")" DC_TYPE
+      R"(","pid":%ld,"tid":%d,"ts":%llu,"dur":0,"ph":2,"args":{"hhash":"%s","devx.qp":%u,)"
+      R"("devx.ack_timeout":%u,"devx.retry_count":%u,"devx.rnr_retry":%u,"tool":"engine_hwts"}})"
+      "\n",
+      static_cast<unsigned long long>(s->next_id()),
+      static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
+      static_cast<unsigned long long>(ts), s->hhash().c_str(), c.qpn, c.ack_timeout, c.retry_count,
+      c.rnr_retry);
   if (n > 0) s->write(line, static_cast<std::size_t>(n));
 }
 
@@ -2060,12 +2194,14 @@ int obj_modify_wrap(void* obj, const void* in, size_t inlen, void* out, size_t o
       gotcha_get_wrappee(g_h_obj_modify));
   if (real == nullptr) return -1;
   const int r = real(obj, in, inlen, out, outlen);
-  if (r != 0 || !enabled() || tracer_thread_active() || inlen <= kModAckReqFreqOffset) return r;
+  if (r != 0 || !enabled() || tracer_thread_active()) return r;
   const uint8_t* cmd = static_cast<const uint8_t*>(in);
-  if (static_cast<uint16_t>((cmd[0] << 8) | cmd[1]) != kInit2RtrQp) return r;
-  emit_qp_connect(be32_at(cmd + kModQpnOffset) & 0xffffffu,
-                  be32_at(cmd + kModRemoteQpnOffset) & 0xffffffu,
-                  static_cast<unsigned>(cmd[kModAckReqFreqOffset] >> 4));
+  datacrumbs::utils::doca_qp::Rtr rtr{};
+  datacrumbs::utils::doca_qp::Rts rts{};
+  if (datacrumbs::utils::doca_qp::parse_rtr(cmd, inlen, &rtr))
+    emit_qp_connect(rtr);
+  else if (datacrumbs::utils::doca_qp::parse_rts(cmd, inlen, &rts))
+    emit_qp_rts(rts);
   return r;
 }
 
@@ -2093,6 +2229,8 @@ void datacrumbs::client::doca::init() {
   datacrumbs::Singleton<EngineSink>::get_instance();
   init_agg_table();
   g_poll_stamps = datacrumbs::ConfigurationManager::runtime().engine_poll_stamps_enabled &&
+                  capture_mode() == EngineCaptureMode::RECORDS;
+  g_recv_stamps = datacrumbs::ConfigurationManager::runtime().engine_recv_stamps_enabled &&
                   capture_mode() == EngineCaptureMode::RECORDS;
   static gotcha_binding_t bindings[] = {
       {"mlx5dv_devx_umem_reg", reinterpret_cast<void*>(umem_reg_wrap), &g_h_umem_reg},

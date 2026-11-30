@@ -653,19 +653,42 @@ void emit_post_op(uint32_t qp, uint64_t wr_id, const char* op, unsigned wr_opcod
 // between two nodes' traces: a send on one side and its completion on the other carry only their
 // own local qp numbers, so without this pairing they cannot be matched. Emitted once per connect,
 // so it gets its own record shape rather than adding a field every completion would carry.
-void emit_connect(uint32_t qp, uint32_t dest_qp) {
+// min_rnr_timer is this receiver's RNR code, sent to the peer in every RNR NAK; -1 when the
+// transition does not set it.
+void emit_connect(uint32_t qp, uint32_t dest_qp, int min_rnr_timer) {
   datacrumbs::client::PfwSink* s = sink();
   if (s == nullptr) return;
   char line[512];
   const int n = std::snprintf(
       line, sizeof(line),
       R"({"id":%llu,"name":"qp_connect","cat":")" DC_CAT R"(","type":")" DC_TYPE
-      R"(","pid":%ld,"tid":%d,"ts":%llu,"ph":2,"args":{"hhash":"%s","ibv.qp":%u,"ibv.dest_qp":%u,"tool":"rdma_hwts"}})"
+      R"(","pid":%ld,"tid":%d,"ts":%llu,"ph":2,"args":{"hhash":"%s","ibv.qp":%u,"ibv.dest_qp":%u,)"
+      R"("ibv.min_rnr_timer":%d,"tool":"rdma_hwts"}})"
       "\n",
       static_cast<unsigned long long>(s->next_id()),
       static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
       static_cast<unsigned long long>(s->clock().remap(mono_ns()) / DATACRUMBS_TIME_DIVISOR_NS),
-      s->hhash().c_str(), qp, dest_qp);
+      s->hhash().c_str(), qp, dest_qp, min_rnr_timer);
+  if (n > 0) s->write(line, static_cast<std::size_t>(n));
+}
+
+/// The requester's retry budget, from the transition that sets it: the ack timeout exponent of
+/// 4.096 us and the retry counts after a timeout and after an RNR NAK. -1 for a field the
+/// transition leaves alone.
+void emit_rts(uint32_t qp, int timeout, int retry_cnt, int rnr_retry) {
+  datacrumbs::client::PfwSink* s = sink();
+  if (s == nullptr) return;
+  char line[512];
+  const int n = std::snprintf(
+      line, sizeof(line),
+      R"({"id":%llu,"name":"qp_rts","cat":")" DC_CAT R"(","type":")" DC_TYPE
+      R"(","pid":%ld,"tid":%d,"ts":%llu,"ph":2,"args":{"hhash":"%s","ibv.qp":%u,)"
+      R"("ibv.timeout":%d,"ibv.retry_cnt":%d,"ibv.rnr_retry":%d,"tool":"rdma_hwts"}})"
+      "\n",
+      static_cast<unsigned long long>(s->next_id()),
+      static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
+      static_cast<unsigned long long>(s->clock().remap(mono_ns()) / DATACRUMBS_TIME_DIVISOR_NS),
+      s->hhash().c_str(), qp, timeout, retry_cnt, rnr_retry);
   if (n > 0) s->write(line, static_cast<std::size_t>(n));
 }
 
@@ -1364,7 +1387,13 @@ extern "C" __attribute__((visibility("default"))) int ibv_modify_qp(struct ibv_q
   if (real == nullptr)
     real = real_verbs<int (*)(struct ibv_qp*, struct ibv_qp_attr*, int)>("ibv_modify_qp");
   if (qp != nullptr && attr != nullptr && (attr_mask & IBV_QP_DEST_QPN) != 0)
-    emit_connect(qp->qp_num, attr->dest_qp_num);
+    emit_connect(qp->qp_num, attr->dest_qp_num,
+                 (attr_mask & IBV_QP_MIN_RNR_TIMER) != 0 ? attr->min_rnr_timer : -1);
+  if (qp != nullptr && attr != nullptr &&
+      (attr_mask & (IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY)) != 0)
+    emit_rts(qp->qp_num, (attr_mask & IBV_QP_TIMEOUT) != 0 ? attr->timeout : -1,
+             (attr_mask & IBV_QP_RETRY_CNT) != 0 ? attr->retry_cnt : -1,
+             (attr_mask & IBV_QP_RNR_RETRY) != 0 ? attr->rnr_retry : -1);
   return real != nullptr ? real(qp, attr, attr_mask) : -1;
 }
 

@@ -161,7 +161,8 @@ gotcha_wrappee_handle_t g_h_proc_destroy;
 constexpr int kStateFree = 0;
 constexpr int kStateClaimed = 1;
 constexpr int kStateReady = 2;
-/// A DPA CQ whose owner is going away: no longer read, freed by the next sweep.
+/// A DPA CQ whose owner is going away: no longer read, freed by the next sweep. A umem being
+/// deregistered: nothing new binds to it.
 constexpr int kStateDying = 3;
 
 // Physical positions a 256 KB region (the cap scan_wqe enforces below) can hold, one 64-byte slot
@@ -1873,6 +1874,14 @@ void bind_rq(void* ctx, const datacrumbs::utils::doca_qp::Dbr& d, uint32_t qpn, 
     g_rq[r].seen.store(datacrumbs::utils::doca_qp::be32(g_rq[r].dbr) & 0xffffu,
                        std::memory_order_relaxed);
     g_rq[r].state.store(kStateReady, std::memory_order_seq_cst);
+    // The region may have started to go away since it matched: back out. A submit hook that read
+    // the queue between the store above and this check can still read a record being freed; that
+    // needs a QP created on a region its own process is deregistering at the same instant.
+    if (g_umem[match].state.load(std::memory_order_seq_cst) != kStateReady) {
+      g_rq[r].state.store(kStateFree, std::memory_order_seq_cst);
+      g_rq_unbound.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     int top = g_rq_top.load(std::memory_order_relaxed);
     while (top < r + 1 && !g_rq_top.compare_exchange_weak(top, r + 1, std::memory_order_release)) {
     }
@@ -2009,6 +2018,11 @@ int umem_dereg_wrap(void* umem) {
   for (int i = 0; i < kMaxUmem; ++i) {
     if (g_umem[i].state.load(std::memory_order_acquire) != kStateReady) continue;
     if (g_umem[i].obj != umem) continue;
+    // Dying before the receive queues are retired, so bind_rq no longer takes this region; a
+    // bind that matched it just before re-checks after it publishes its queue (bind_rq).
+    int ready = kStateReady;
+    if (!g_umem[i].state.compare_exchange_strong(ready, kStateDying, std::memory_order_seq_cst))
+      continue;
     // Receive queues first, outside the ring flag: the wait is for submit hooks, which never
     // take the flag, so holding it here would only stall the sweep.
     for (int q = 0; q < kMaxQp; ++q)

@@ -224,6 +224,7 @@ struct Cq {
   struct mlx5dv_clock_info clock {};
   uint64_t clock_at = 0;
   bool convert = false;
+  bool real_time = false;
   /// A DPA-native CQ lives in the DPA heap, which the host cannot address: each sweep copies the
   /// ring from daddr into buf (host memory owned here) through the FlexIO process, then reads buf.
   void* dpa_proc = nullptr;
@@ -831,7 +832,8 @@ bool tally_raw(const RawCqe& r, const char* join_state) {
   ++t.count;
   t.bytes += r.byte_cnt();
   ++t.opcode_hist[r.opcode() & 0xf];
-  const uint64_t hw = r.hw_ns();
+  // A real-time stamp is seconds over nanoseconds, so its raw difference is not a gap.
+  const uint64_t hw = r.dev_ns != 0 ? r.dev_ns : r.hw_ns();
   if (t.last_hw_ns != 0 && hw > t.last_hw_ns) ++t.gap_hist[gap_bucket(hw - t.last_hw_ns)];
   if (hw != 0) t.last_hw_ns = hw;
   if (std::strcmp(join_state, "matched") == 0)
@@ -918,7 +920,7 @@ void emit_from_raw(const RawCqe& r) {
   if (s == nullptr) return;
   // opcode_mod is a uint8_t: every value it holds indexes the table, no out-of-range fallback
   // needed. The CQE timestamp is the raw HCA cycle counter, not a PHC-domain reading, so remap_raw
-  // (not remap_hw) carries it. phc here is resolved per CQ; see phc_of_context for why a
+  // (not remap_hw) carries it, unless dev_ns already holds it in its device's PHC time. phc here is resolved per CQ; see phc_of_context for why a
   // process-wide guess is wrong.
   const int phc = (cq_idx >= 0 && cq_idx < kMaxCq) ? g_cq[cq_idx].phc : -1;
   uint64_t ref = 0;
@@ -988,7 +990,7 @@ void emit_from_raw(const RawCqe& r) {
       // did not: COMPLETE with a zero duration would draw as a zero-width box and hide the
       // difference between instantaneous and unknown.
       R"({"id":%llu,"name":"%s","cat":")" DC_CAT R"(","type":")" DC_TYPE
-      R"(","pid":%ld,"tid":%d,"ts":%llu,"dur":%llu,"ph":%u,"args":{"hhash":"%s","cqe.clock":"%s","cqe.phc":%d,"cqe.bytes":%u,"cqe.imm":%u,"cqe.opcode":%u,"cqe.class":"%s","cqe.cq":%d,"engine.op":"%s","engine.src_len":%llu,"engine.dst_len":%llu,"cqe.submit_delta_ns":%lld,"cqe.hw_ns":%llu,"cqe.join":"%s","mlx5.opcode":"%s","mlx5.opcode_raw":%u,"cqe.qpn":%u,"cqe.sop":%u,"cqe.dpa":%d,"cqe.seen_ns":%llu,"cqe.absent_ns":%llu,"tool":"engine_hwts"}})"
+      R"(","pid":%ld,"tid":%d,"ts":%llu,"dur":%llu,"ph":%u,"args":{"hhash":"%s","cqe.clock":"%s","cqe.phc":%d,"cqe.bytes":%u,"cqe.imm":%u,"cqe.opcode":%u,"cqe.class":"%s","cqe.cq":%d,"engine.op":"%s","engine.src_len":%llu,"engine.dst_len":%llu,"cqe.submit_delta_ns":%lld,"cqe.hw_ns":%llu,"cqe.dev_ns":%llu,"cqe.join":"%s","mlx5.opcode":"%s","mlx5.opcode_raw":%u,"cqe.qpn":%u,"cqe.sop":%u,"cqe.dpa":%d,"cqe.seen_ns":%llu,"cqe.absent_ns":%llu,"tool":"engine_hwts"}})"
       "\n",
       static_cast<unsigned long long>(s->next_id()), record_name,
       static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
@@ -996,7 +998,7 @@ void emit_from_raw(const RawCqe& r) {
       static_cast<unsigned long long>(dur), ph, s->hhash().c_str(), cqe_clock, phc, byte_cnt,
       r.imm(), opcode, klass, cq_idx, namebuf, static_cast<unsigned long long>(req.src_len),
       static_cast<unsigned long long>(req.dst_len), submit_delta,
-      static_cast<unsigned long long>(ref), join_state, opcode_name, opcode_raw, qpn,
+      static_cast<unsigned long long>(ref), static_cast<unsigned long long>(r.dev_ns), join_state, opcode_name, opcode_raw, qpn,
       static_cast<unsigned>(r.sop()), dpa ? 1 : 0, seen_on_axis, absent_on_axis);
   if (n > 0) {
     s->write(line, static_cast<std::size_t>(n));
@@ -1050,7 +1052,9 @@ void refresh_clock(Cq& cq, uint64_t now_ns) {
   namespace cc = datacrumbs::client::cqe_clock;
   if (cq.ctx == nullptr || cq.phc < 0) return;
   if (cq.clock_at != 0 && now_ns - cq.clock_at < cc::kRefreshNs) return;
+  if (cq.clock_at == 0) cq.real_time = cc::real_time(cq.ctx);
   cq.clock_at = now_ns;
+  if (cq.real_time) return;
   auto* get = cc::resolve();
   datacrumbs::client::PfwSink* s = sink();
   if (get == nullptr || s == nullptr || get(cq.ctx, &cq.clock) != 0) {
@@ -1123,9 +1127,12 @@ size_t drain(Cq& cq, int idx) {
         capture_mode() == EngineCaptureMode::RECORDS && sample_n > 1 &&
         (g_capture_seen.fetch_add(1, std::memory_order_relaxed) + 1) % sample_n != 0;
     if (!sample_gated) {
-      const uint64_t dev_ns = cq.convert && !err ? datacrumbs::client::cqe_clock::device_ns(
-                                                        cq.clock, be64_at(e + kTsOffset))
-                                                  : 0;
+      namespace cc = datacrumbs::client::cqe_clock;
+      const uint64_t raw = be64_at(e + kTsOffset);
+      const uint64_t dev_ns = err            ? 0
+                              : cq.real_time ? cc::real_time_ns(raw)
+                              : cq.convert   ? cc::device_ns(cq.clock, raw)
+                                             : 0;
       capture(e, idx, err, now_ns, dev_ns);
     }
     ++cq.ci;

@@ -1836,6 +1836,12 @@ void bind_qp_doorbell(void* ctx, const uint8_t* cmd, size_t inlen, const void* o
 /// buffer, or a QP with no receive queue of its own, gets no receive stamps.
 void bind_qp_rq(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, size_t outlen) {
   namespace q = datacrumbs::utils::doca_qp;
+  if (stats_enabled() && inlen > q::kDbrUmemValidOffset)
+    DC_LOG_INFO("[doca_engine] qp receive doorbell fields: inlen %zu valid 0x%02x umem %u addr "
+                "0x%llx rq_type %u log_rq 0x%02x",
+                inlen, cmd[q::kDbrUmemValidOffset], q::be32(cmd + q::kDbrUmemIdOffset),
+                static_cast<unsigned long long>(q::be64(cmd + q::kDbrAddrOffset)),
+                cmd[q::kRqTypeOffset] & 0x7u, cmd[q::kLogRqOffset]);
   q::Dbr d{};
   if (!q::parse_dbr(cmd, inlen, &d) || !d.has_rq || out == nullptr ||
       outlen < kCreateQpOutQpnOffset + 4)
@@ -1845,6 +1851,11 @@ void bind_qp_rq(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, si
     if (g_umem[i].state.load(std::memory_order_acquire) != kStateReady) continue;
     if (g_umem[i].ctx == ctx && g_umem[i].id == d.umem_id && g_umem[i].addr != nullptr) match = i;
   }
+  if (stats_enabled())
+    for (int i = 0; i < kMaxUmem; ++i)
+      if (g_umem[i].state.load(std::memory_order_acquire) == kStateReady && g_umem[i].ctx == ctx)
+        DC_LOG_INFO("[doca_engine] qp receive doorbell: ctx umem %u of %zu bytes", g_umem[i].id,
+                    g_umem[i].size);
   if (stats_enabled())
     DC_LOG_INFO("[doca_engine] qp receive doorbell: umem %u offset %llu, %s", d.umem_id,
                 static_cast<unsigned long long>(d.offset), match >= 0 ? "bound" : "not tracked");

@@ -114,9 +114,11 @@ class ConfigurationManager {
   // doca_pe_progress return that handled an event. They split detection from the host work beside
   // the device in the critical path.
   bool engine_poll_stamps_enabled{true};
-  // Off drops the receive-post stamp: a submit that moved a receive queue's doorbell counter, with
+  // On adds the receive-post stamp: a submit that moved a receive queue's doorbell counter, with
   // the queue pair and the counter, which joins each receive buffer's repost to its completion.
-  bool engine_recv_stamps_enabled{true};
+  // Off by default: it reads every bound queue's doorbell after each submit (+2.3% on the E3
+  // aggregator), and the default build's overhead numbers were measured without it.
+  bool engine_recv_stamps_enabled{false};
   // Off re-parses every scanned entry's data segments even when its control-segment bytes have not
   // changed since the last scan. Diagnostic: isolates the rescan cache's contribution to cost from
   // the join table's.

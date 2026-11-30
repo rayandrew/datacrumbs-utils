@@ -170,7 +170,7 @@ void ConfigurationManager::load_runtime_system_configuration() {
   engine_wraps = setting(DATACRUMBS_ENV_ENGINE_WRAPS);
   engine_join_enabled = setting_flag_default_on(DATACRUMBS_ENV_ENGINE_JOIN);
   engine_poll_stamps_enabled = setting_flag_default_on(DATACRUMBS_ENV_ENGINE_POLL_STAMPS);
-  engine_recv_stamps_enabled = setting_flag_default_on(DATACRUMBS_ENV_ENGINE_RECV_STAMPS);
+  engine_recv_stamps_enabled = setting_flag(DATACRUMBS_ENV_ENGINE_RECV_STAMPS);
   engine_scan_cache_enabled = setting_flag_default_on(DATACRUMBS_ENV_ENGINE_SCAN_CACHE);
   engine_skip_idle_enabled = setting_flag_default_on(DATACRUMBS_ENV_ENGINE_SKIP_IDLE);
   engine_doorbell_enabled = setting_flag(DATACRUMBS_ENV_ENGINE_DOORBELL);

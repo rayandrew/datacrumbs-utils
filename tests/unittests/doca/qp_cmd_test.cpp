@@ -87,7 +87,7 @@ void create_names_the_doorbell_record() {
   uint8_t cmd[kLen];
   filled(cmd, q::QpCmd::kCreate);
   cmd[0x18 + 0x09] = static_cast<uint8_t>(0x80 | (5 << 3) | 0x2);  // log_rq_size 5
-  put32(cmd + 0x18 + 0x84, 17);
+  put32(cmd + 0x18 + 0xe4, 17);
   put64(cmd + 0x18 + 0xa0, 0x2040);
   cmd[0x18 + 0xac] = 0xf8;  // rq_type 0: a regular receive queue
   cmd[0x18 + 0xd0] = 0x10;

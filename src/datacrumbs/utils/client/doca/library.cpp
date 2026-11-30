@@ -1897,7 +1897,20 @@ void* obj_create_wrap(void* ctx, const void* in, size_t inlen, void* out, size_t
     if (r != nullptr && g_recv_stamps) bind_qp_rq(ctx, cmd, inlen, out, outlen);
     return r;
   }
-  if (static_cast<uint16_t>((cmd[0] << 8) | cmd[1]) != kCreateCq) return r;
+  if (static_cast<uint16_t>((cmd[0] << 8) | cmd[1]) != kCreateCq) {
+    if (stats_enabled()) {
+      char hex[3 * 0x100 + 1];
+      const size_t n = inlen < 0x100 ? inlen : 0x100;
+      for (size_t i = 0; i < n; ++i) std::snprintf(hex + 3 * i, 4, "%02x ", cmd[i]);
+      hex[3 * n] = 0;
+      DC_LOG_INFO("[doca_engine] devx create 0x%04x inlen %zu out %08x %08x: %s",
+                  static_cast<unsigned>((cmd[0] << 8) | cmd[1]), inlen,
+                  out != nullptr && outlen >= 8 ? be32_at(static_cast<const unsigned char*>(out) + 4) : 0,
+                  out != nullptr && outlen >= 12 ? be32_at(static_cast<const unsigned char*>(out) + 8) : 0,
+                  hex);
+    }
+    return r;
+  }
   // Bind the umem the command names, not the one registered most recently. Concurrent contexts
   // interleave their registrations, and picking the most recent one can silently bind the wrong
   // buffer.

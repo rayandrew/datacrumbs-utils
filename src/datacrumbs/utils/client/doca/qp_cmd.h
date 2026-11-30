@@ -28,7 +28,7 @@ constexpr std::size_t kMinRnrNakOffset = kQpc + 0x94;   // low 5 bits
 // its byte 8.
 constexpr std::size_t kAckTimeoutOffset = kQpc + 0x18 + 0x08;
 constexpr std::size_t kLogRqOffset = kQpc + 0x09;   // log_rq_size bits 3-6, log_rq_stride 0-2
-constexpr std::size_t kDbrUmemIdOffset = kQpc + 0x84;
+constexpr std::size_t kDbrUmemIdOffset = kQpc + 0xe4;
 constexpr std::size_t kDbrAddrOffset = kQpc + 0xa0;
 constexpr std::size_t kRqTypeOffset = kQpc + 0xac;  // low 3 bits; 0 is a regular receive queue
 constexpr std::size_t kDbrUmemValidOffset = kQpc + 0xd0;

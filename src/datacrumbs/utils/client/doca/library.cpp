@@ -268,6 +268,7 @@ std::atomic<int> g_rq_readers{0};
 std::atomic<uint64_t> g_rq_bound{0};
 std::atomic<uint64_t> g_rq_unbound{0};
 /// A QP named on a shared receive queue that already had one: stamps then carry the last QP only.
+/// A QP destroyed and created again on the same queue counts too: nothing here sees the destroy.
 std::atomic<uint64_t> g_rq_shared{0};
 /// Receive-post stamps with no QP yet: posts made before the QP that shares the queue was created.
 std::atomic<uint64_t> g_rq_no_qp{0};

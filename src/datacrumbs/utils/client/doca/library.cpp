@@ -247,11 +247,12 @@ struct Qp {
 constexpr int kMaxQp = 64;
 Qp g_qp[kMaxQp];
 
-/// A receive queue whose doorbell record the submit hook reads, located from CREATE_QP's own
-/// dbr_umem_id and dbr_addr.
+/// A receive queue whose doorbell record the submit hook reads: a QP's own, located from CREATE_QP,
+/// or a shared one (DOCA's RMP), located from CREATE_RMP and given its QP when the QP is created.
 struct Rq {
   std::atomic<int> state{kStateFree};
-  uint32_t qpn = 0;
+  std::atomic<uint32_t> qpn{0};
+  uint32_t srq = 0;  ///< the RMP's number, 0 for a QP's own queue
   uint32_t umem_id = 0;
   void* ctx = nullptr;
   const unsigned char* dbr = nullptr;
@@ -1283,6 +1284,7 @@ struct PollStamp {
   int32_t pid;
   int32_t tid;
   uint32_t qpn;
+  uint32_t srq;
   uint16_t rq;
   uint16_t posted;
   StampKind kind;
@@ -1328,9 +1330,10 @@ bool g_recv_stamps = false;
 thread_local uint64_t tl_submits = 0;
 thread_local bool tl_armed = false;
 
-void push_stamp(StampKind kind, uint32_t qpn = 0, uint16_t rq = 0, uint16_t posted = 0) {
+void push_stamp(StampKind kind, uint32_t qpn = 0, uint32_t srq = 0, uint16_t rq = 0,
+                uint16_t posted = 0) {
   const PollStamp p{mono_ns(), tl_submits, static_cast<int32_t>(datacrumbs::client::self_pid()),
-                    static_cast<int32_t>(tid()), qpn, rq, posted, kind};
+                    static_cast<int32_t>(tid()), qpn, srq, rq, posted, kind};
   if (!g_poll_ring.push(p)) g_poll_dropped.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1350,7 +1353,8 @@ void recv_post_stamps() {
     const uint32_t v = datacrumbs::utils::doca_qp::be32(q.dbr) & 0xffffu;
     const uint32_t old = q.seen.exchange(v, std::memory_order_relaxed);
     if (old != v)
-      push_stamp(StampKind::kRecvPost, q.qpn, static_cast<uint16_t>(v),
+      push_stamp(StampKind::kRecvPost, q.qpn.load(std::memory_order_relaxed), q.srq,
+                 static_cast<uint16_t>(v),
                  datacrumbs::utils::doca_qp::rq_posted(old, v));
   }
   g_rq_readers.fetch_sub(1, std::memory_order_seq_cst);
@@ -1371,10 +1375,11 @@ unsigned drain_poll_ring() {
           line, sizeof(line),
           R"({"id":%llu,"name":"doca_recv_post","cat":")" DC_CAT R"(","type":")" DC_TYPE
           R"(","pid":%d,"tid":%d,"ts":%llu,"dur":0,"ph":2,"args":{"hhash":"%s","devx.qp":%u,)"
-          R"("rq.counter":%u,"rq.posted":%u,"poll.submits":%llu,"tool":"engine_hwts"}})"
+          R"("devx.srq":%u,"rq.counter":%u,"rq.posted":%u,"poll.submits":%llu,)"
+          R"("tool":"engine_hwts"}})"
           "\n",
           static_cast<unsigned long long>(s->next_id()), p.pid, p.tid,
-          static_cast<unsigned long long>(ts), s->hhash().c_str(), p.qpn,
+          static_cast<unsigned long long>(ts), s->hhash().c_str(), p.qpn, p.srq,
           static_cast<unsigned>(p.rq), static_cast<unsigned>(p.posted),
           static_cast<unsigned long long>(p.submits));
       if (len > 0) s->write(line, static_cast<std::size_t>(len));
@@ -1832,33 +1837,18 @@ void bind_qp_doorbell(void* ctx, const uint8_t* cmd, size_t inlen, const void* o
   g_doorbell_unbound.fetch_add(1, std::memory_order_relaxed);
 }
 
-/// Bind a new QP's receive doorbell record for the submit hook. A doorbell outside a registered
-/// buffer, or a QP with no receive queue of its own, gets no receive stamps.
-void bind_qp_rq(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, size_t outlen) {
-  namespace q = datacrumbs::utils::doca_qp;
-  if (stats_enabled() && inlen > q::kDbrUmemValidOffset)
-    DC_LOG_INFO("[doca_engine] qp receive doorbell fields: inlen %zu valid 0x%02x umem %u addr "
-                "0x%llx rq_type %u log_rq 0x%02x",
-                inlen, cmd[q::kDbrUmemValidOffset], q::be32(cmd + q::kDbrUmemIdOffset),
-                static_cast<unsigned long long>(q::be64(cmd + q::kDbrAddrOffset)),
-                cmd[q::kRqTypeOffset] & 0x7u, cmd[q::kLogRqOffset]);
-  q::Dbr d{};
-  if (!q::parse_dbr(cmd, inlen, &d) || !d.has_rq || out == nullptr ||
-      outlen < kCreateQpOutQpnOffset + 4)
-    return;
+/// Bind a receive queue's doorbell record for the submit hook. A doorbell outside a registered
+/// buffer gets no receive stamps.
+void bind_rq(void* ctx, const datacrumbs::utils::doca_qp::Dbr& d, uint32_t qpn, uint32_t srq) {
   int match = -1;
   for (int i = 0; i < kMaxUmem; ++i) {
     if (g_umem[i].state.load(std::memory_order_acquire) != kStateReady) continue;
     if (g_umem[i].ctx == ctx && g_umem[i].id == d.umem_id && g_umem[i].addr != nullptr) match = i;
   }
   if (stats_enabled())
-    for (int i = 0; i < kMaxUmem; ++i)
-      if (g_umem[i].state.load(std::memory_order_acquire) == kStateReady && g_umem[i].ctx == ctx)
-        DC_LOG_INFO("[doca_engine] qp receive doorbell: ctx umem %u of %zu bytes", g_umem[i].id,
-                    g_umem[i].size);
-  if (stats_enabled())
-    DC_LOG_INFO("[doca_engine] qp receive doorbell: umem %u offset %llu, %s", d.umem_id,
-                static_cast<unsigned long long>(d.offset), match >= 0 ? "bound" : "not tracked");
+    DC_LOG_INFO("[doca_engine] receive doorbell: qp %u srq %u umem %u offset %llu, %s", qpn, srq,
+                d.umem_id, static_cast<unsigned long long>(d.offset),
+                match >= 0 ? "bound" : "not tracked");
   if (match < 0 || d.offset + 4 > g_umem[match].size) {
     g_rq_unbound.fetch_add(1, std::memory_order_relaxed);
     return;
@@ -1867,11 +1857,13 @@ void bind_qp_rq(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, si
     int expect = kStateFree;
     if (!g_rq[r].state.compare_exchange_strong(expect, kStateClaimed, std::memory_order_acquire))
       continue;
-    g_rq[r].qpn = q::be32(static_cast<const uint8_t*>(out) + kCreateQpOutQpnOffset) & 0xffffffu;
+    g_rq[r].qpn.store(qpn, std::memory_order_relaxed);
+    g_rq[r].srq = srq;
     g_rq[r].umem_id = d.umem_id;
     g_rq[r].ctx = ctx;
     g_rq[r].dbr = static_cast<const unsigned char*>(g_umem[match].addr) + d.offset;
-    g_rq[r].seen.store(q::be32(g_rq[r].dbr) & 0xffffu, std::memory_order_relaxed);
+    g_rq[r].seen.store(datacrumbs::utils::doca_qp::be32(g_rq[r].dbr) & 0xffffu,
+                       std::memory_order_relaxed);
     g_rq[r].state.store(kStateReady, std::memory_order_seq_cst);
     int top = g_rq_top.load(std::memory_order_relaxed);
     while (top < r + 1 && !g_rq_top.compare_exchange_weak(top, r + 1, std::memory_order_release)) {
@@ -1880,6 +1872,31 @@ void bind_qp_rq(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, si
     return;
   }
   g_rq_unbound.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// A new QP: bind its own receive queue, or name it on the shared queue it takes entries from.
+void bind_qp_rq(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, size_t outlen) {
+  namespace q = datacrumbs::utils::doca_qp;
+  if (out == nullptr || outlen < kCreateQpOutQpnOffset + 4) return;
+  const uint32_t qpn = q::be32(static_cast<const uint8_t*>(out) + kCreateQpOutQpnOffset) & 0xffffffu;
+  uint32_t srq = 0;
+  if (q::shared_rq(cmd, inlen, &srq)) {
+    for (int r = 0; r < kMaxQp; ++r)
+      if (g_rq[r].state.load(std::memory_order_acquire) == kStateReady && g_rq[r].ctx == ctx &&
+          g_rq[r].srq == srq)
+        g_rq[r].qpn.store(qpn, std::memory_order_relaxed);
+    return;
+  }
+  q::Dbr d{};
+  if (q::parse_dbr(cmd, inlen, &d) && d.has_rq) bind_rq(ctx, d, qpn, 0);
+}
+
+/// A new RMP, DOCA's shared receive queue: its number is in the output at 0x08.
+void bind_rmp(void* ctx, const uint8_t* cmd, size_t inlen, const void* out, size_t outlen) {
+  namespace q = datacrumbs::utils::doca_qp;
+  q::Dbr d{};
+  if (out == nullptr || outlen < 12 || !q::parse_rmp(cmd, inlen, &d)) return;
+  bind_rq(ctx, d, 0, q::be32(static_cast<const uint8_t*>(out) + 0x08) & 0xffffffu);
 }
 
 void* obj_create_wrap(void* ctx, const void* in, size_t inlen, void* out, size_t outlen) {
@@ -1897,20 +1914,12 @@ void* obj_create_wrap(void* ctx, const void* in, size_t inlen, void* out, size_t
     if (r != nullptr && g_recv_stamps) bind_qp_rq(ctx, cmd, inlen, out, outlen);
     return r;
   }
-  if (static_cast<uint16_t>((cmd[0] << 8) | cmd[1]) != kCreateCq) {
-    if (stats_enabled()) {
-      char hex[3 * 0x100 + 1];
-      const size_t n = inlen < 0x100 ? inlen : 0x100;
-      for (size_t i = 0; i < n; ++i) std::snprintf(hex + 3 * i, 4, "%02x ", cmd[i]);
-      hex[3 * n] = 0;
-      DC_LOG_INFO("[doca_engine] devx create 0x%04x inlen %zu out %08x %08x: %s",
-                  static_cast<unsigned>((cmd[0] << 8) | cmd[1]), inlen,
-                  out != nullptr && outlen >= 8 ? be32_at(static_cast<const unsigned char*>(out) + 4) : 0,
-                  out != nullptr && outlen >= 12 ? be32_at(static_cast<const unsigned char*>(out) + 8) : 0,
-                  hex);
-    }
+  if (r != nullptr && g_recv_stamps &&
+      datacrumbs::utils::doca_qp::is(cmd, inlen, datacrumbs::utils::doca_qp::QpCmd::kCreateRmp)) {
+    bind_rmp(ctx, cmd, inlen, out, outlen);
     return r;
   }
+  if (static_cast<uint16_t>((cmd[0] << 8) | cmd[1]) != kCreateCq) return r;
   // Bind the umem the command names, not the one registered most recently. Concurrent contexts
   // interleave their registrations, and picking the most recent one can silently bind the wrong
   // buffer.

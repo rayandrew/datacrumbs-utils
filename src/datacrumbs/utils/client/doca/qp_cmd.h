@@ -13,6 +13,7 @@ enum class QpCmd : uint16_t {
   kCreate = 0x0500,
   kInit2Rtr = 0x0503,
   kRtr2Rts = 0x0504,
+  kCreateRmp = 0x090c,
 };
 
 constexpr std::size_t kQpnOffset = 0x08;
@@ -99,6 +100,30 @@ inline bool parse_dbr(const uint8_t* cmd, std::size_t len, Dbr* out) {
   const bool regular = (cmd[kRqTypeOffset] & 0x7) == 0;
   const unsigned log_rq = (cmd[kLogRqOffset] >> 3) & 0xf;
   *out = Dbr{be32(cmd + kDbrUmemIdOffset), be64(cmd + kDbrAddrOffset), regular && log_rq > 0};
+  return true;
+}
+
+/// CREATE_QP: the shared receive queue (an RMP, for DOCA) the QP takes its receive entries from,
+/// when it has no receive queue of its own.
+inline bool shared_rq(const uint8_t* cmd, std::size_t len, uint32_t* srq) {
+  if (len <= kRqTypeOffset + 3 || !is(cmd, len, QpCmd::kCreate)) return false;
+  if ((cmd[kRqTypeOffset] & 0x7) != 1) return false;
+  *srq = be32(cmd + kRqTypeOffset) & 0xffffffu;
+  return true;
+}
+
+// CREATE_RMP input: the RMP context at 0x20 and its work queue context at 0x30 of that. The work
+// queue names its doorbell record by umem id and offset, as rdma-core's mlx5_ifc.h lays it out.
+constexpr std::size_t kRmpWq = 0x20 + 0x30;
+constexpr std::size_t kWqDbrAddrOffset = kRmpWq + 0x10;
+constexpr std::size_t kWqUmemValidOffset = kRmpWq + 0x24;
+constexpr uint8_t kWqDbrUmemValidBit = 0x80;
+constexpr std::size_t kWqDbrUmemIdOffset = kRmpWq + 0x28;
+
+inline bool parse_rmp(const uint8_t* cmd, std::size_t len, Dbr* out) {
+  if (len <= kWqDbrUmemIdOffset + 3 || !is(cmd, len, QpCmd::kCreateRmp)) return false;
+  if ((cmd[kWqUmemValidOffset] & kWqDbrUmemValidBit) == 0) return false;
+  *out = Dbr{be32(cmd + kWqDbrUmemIdOffset), be64(cmd + kWqDbrAddrOffset), true};
   return true;
 }
 

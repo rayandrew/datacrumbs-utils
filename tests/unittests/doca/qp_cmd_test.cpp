@@ -107,6 +107,36 @@ void create_names_the_doorbell_record() {
   check(!q::parse_dbr(cmd, kLen, &d), "a doorbell outside a umem is not located");
 }
 
+void rmp_names_its_doorbell_record() {
+  // DOCA's shared receive queue, as a BlueField-3 run sent it: the work queue context starts at
+  // 0x50, every bit but the fields read here set.
+  uint8_t cmd[kLen];
+  filled(cmd, q::QpCmd::kCreateRmp);
+  put64(cmd + 0x50 + 0x10, 0x10000);
+  cmd[0x50 + 0x24] = 0xc0 | 0x3f;  // dbr_umem_valid, wq_umem_valid, then other fields
+  put32(cmd + 0x50 + 0x28, 3);
+  q::Dbr d{};
+  check(q::parse_rmp(cmd, kLen, &d), "a CREATE_RMP with a umem doorbell parses");
+  check(d.umem_id == 3 && d.offset == 0x10000 && d.has_rq, "rmp doorbell");
+  cmd[0x50 + 0x24] = 0x7f;
+  check(!q::parse_rmp(cmd, kLen, &d), "an rmp doorbell outside a umem is not located");
+  filled(cmd, q::QpCmd::kCreate);
+  check(!q::parse_rmp(cmd, kLen, &d), "a CREATE_QP is not a CREATE_RMP");
+}
+
+void a_qp_on_a_shared_queue_names_it() {
+  uint8_t cmd[kLen];
+  filled(cmd, q::QpCmd::kCreate);
+  cmd[0x18 + 0xac] = 0xf8 | 1;  // rq_type 1, then the shared queue's 24-bit number
+  cmd[0x18 + 0xad] = 0x00;
+  cmd[0x18 + 0xae] = 0x07;
+  cmd[0x18 + 0xaf] = 0xae;
+  uint32_t srq = 0;
+  check(q::shared_rq(cmd, kLen, &srq) && srq == 0x7ae, "qp's shared receive queue");
+  cmd[0x18 + 0xac] = 0xf8;
+  check(!q::shared_rq(cmd, kLen, &srq), "a qp with its own receive queue shares none");
+}
+
 void receive_posts_count_across_the_wrap() {
   check(q::rq_posted(10, 13) == 3, "three posts");
   check(q::rq_posted(0xfffe, 0x0001) == 3, "the 16-bit counter wraps");
@@ -120,6 +150,8 @@ int main() {
   rts_reads_the_retry_budget();
   each_parser_takes_only_its_own_command();
   create_names_the_doorbell_record();
+  rmp_names_its_doorbell_record();
+  a_qp_on_a_shared_queue_names_it();
   receive_posts_count_across_the_wrap();
   if (g_failures == 0) std::printf("qp_cmd: all passed\n");
   return g_failures == 0 ? 0 : 1;

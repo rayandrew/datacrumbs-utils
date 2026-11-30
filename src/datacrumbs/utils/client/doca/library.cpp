@@ -2009,6 +2009,14 @@ int umem_dereg_wrap(void* umem) {
   for (int i = 0; i < kMaxUmem; ++i) {
     if (g_umem[i].state.load(std::memory_order_acquire) != kStateReady) continue;
     if (g_umem[i].obj != umem) continue;
+    // Receive queues first, outside the ring flag: the wait is for submit hooks, which never
+    // take the flag, so holding it here would only stall the sweep.
+    for (int q = 0; q < kMaxQp; ++q)
+      if (g_rq[q].state.load(std::memory_order_acquire) == kStateReady &&
+          g_rq[q].ctx == g_umem[i].ctx && g_rq[q].umem_id == g_umem[i].id)
+        g_rq[q].state.store(kStateFree, std::memory_order_seq_cst);
+    while (g_rq_readers.load(std::memory_order_seq_cst) != 0) {
+    }
     // Taken once for both the completion queues and the region itself: a sweep already walking
     // either of them finishes before the caller frees the memory under it, and a sweep that
     // starts after this sees the state below and skips.
@@ -2029,12 +2037,6 @@ int umem_dereg_wrap(void* umem) {
       if (g_qp[q].state.load(std::memory_order_acquire) == kStateReady &&
           g_qp[q].umem_id == g_umem[i].id)
         g_qp[q].state.store(kStateFree, std::memory_order_release);
-    for (int q = 0; q < kMaxQp; ++q)
-      if (g_rq[q].state.load(std::memory_order_acquire) == kStateReady &&
-          g_rq[q].ctx == g_umem[i].ctx && g_rq[q].umem_id == g_umem[i].id)
-        g_rq[q].state.store(kStateFree, std::memory_order_seq_cst);
-    while (g_rq_readers.load(std::memory_order_seq_cst) != 0) {
-    }
     g_umem[i].addr = nullptr;
     g_umem[i].state.store(kStateFree, std::memory_order_release);
     g_ring_pushing.clear(std::memory_order_release);

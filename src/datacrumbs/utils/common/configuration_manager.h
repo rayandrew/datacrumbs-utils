@@ -110,6 +110,10 @@ class ConfigurationManager {
   // but skips the submit/completion join table entirely: a count-only mode with none of the join
   // cost, for a collection instrument that only needs throughput and cannot pay for per-op names.
   bool engine_join_enabled{true};
+  // Off drops the two poll stamps per submit: the first doca_pe_progress entry after it and each
+  // doca_pe_progress return that handled an event. They split detection from the host work beside
+  // the device in the critical path.
+  bool engine_poll_stamps_enabled{true};
   // Off re-parses every scanned entry's data segments even when its control-segment bytes have not
   // changed since the last scan. Diagnostic: isolates the rescan cache's contribution to cost from
   // the join table's.

@@ -1254,6 +1254,86 @@ size_t sweep_all_cqs(bool force, bool* deferred) {
 constexpr unsigned kDrainPerTick = 4096;
 uint64_t g_last_health_ns = 0;
 
+/// One poll stamp: the first doca_pe_progress entry after a submit ("first") or the return of a
+/// doca_pe_progress call that handled an event ("win"). `submits` is the thread's submit count at
+/// that moment, so the reader can tie a stamp to the submit it follows.
+struct PollStamp {
+  uint64_t ns;
+  uint64_t submits;
+  int32_t pid;
+  int32_t tid;
+  uint8_t win;
+};
+
+constexpr size_t kPollCap = 1u << 16;  // power of two: required by the index math below
+
+/// The same bounded ring as RawCqeRing, with a flag that makes the push side one producer at a
+/// time: any application thread can poll. The flag is uncontended in a one-thread poll loop.
+struct PollRing {
+  PollStamp cells[kPollCap];
+  alignas(64) std::atomic<uint64_t> head{0};
+  alignas(64) std::atomic<uint64_t> tail{0};
+  std::atomic_flag pushing = ATOMIC_FLAG_INIT;
+
+  bool push(const PollStamp& item) {
+    while (pushing.test_and_set(std::memory_order_acquire)) {
+    }
+    const uint64_t h = head.load(std::memory_order_relaxed);
+    const bool room = h - tail.load(std::memory_order_acquire) < kPollCap;
+    if (room) {
+      cells[h & (kPollCap - 1)] = item;
+      head.store(h + 1, std::memory_order_release);
+    }
+    pushing.clear(std::memory_order_release);
+    return room;
+  }
+
+  bool pop(PollStamp* out) {
+    const uint64_t t = tail.load(std::memory_order_relaxed);
+    if (t == head.load(std::memory_order_acquire)) return false;
+    *out = cells[t & (kPollCap - 1)];
+    tail.store(t + 1, std::memory_order_release);
+    return true;
+  }
+};
+
+PollRing g_poll_ring;
+std::atomic<uint64_t> g_poll_dropped{0};
+/// Set once in init(): stamps are records, so only RECORDS mode writes them.
+bool g_poll_stamps = false;
+thread_local uint64_t tl_submits = 0;
+thread_local bool tl_armed = false;
+
+void poll_stamp(bool win) {
+  const PollStamp p{mono_ns(), tl_submits, static_cast<int32_t>(datacrumbs::client::self_pid()),
+                    static_cast<int32_t>(tid()), static_cast<uint8_t>(win ? 1 : 0)};
+  if (!g_poll_ring.push(p)) g_poll_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// Only the ring's one consumer calls this: it runs under g_ring_draining.
+unsigned drain_poll_ring() {
+  datacrumbs::client::PfwSink* s = sink();
+  PollStamp p;
+  unsigned n = 0;
+  while (n < kDrainPerTick && g_poll_ring.pop(&p)) {
+    ++n;
+    if (s == nullptr) continue;
+    const uint64_t ts = s->clock().remap(p.ns) / DATACRUMBS_TIME_DIVISOR_NS;
+    char line[384];
+    const int len = std::snprintf(
+        line, sizeof(line),
+        R"({"id":%llu,"name":"doca_pe_progress","cat":")" DC_CAT R"(","type":")" DC_TYPE
+        R"(","pid":%d,"tid":%d,"ts":%llu,"dur":0,"ph":2,"args":{"hhash":"%s","poll.edge":"%s",)"
+        R"("poll.submits":%llu,"tool":"engine_hwts"}})"
+        "\n",
+        static_cast<unsigned long long>(s->next_id()), p.pid, p.tid,
+        static_cast<unsigned long long>(ts), s->hhash().c_str(), p.win ? "win" : "first",
+        static_cast<unsigned long long>(p.submits));
+    if (len > 0) s->write(line, static_cast<std::size_t>(len));
+  }
+  return n;
+}
+
 bool drain_ring() {
   // A loser reports no work rather than waiting; the next tick picks up the rest.
   if (g_ring_draining.test_and_set(std::memory_order_acquire)) return false;
@@ -1263,6 +1343,7 @@ bool drain_ring() {
     emit_from_raw(r);
     ++n;
   }
+  n += drain_poll_ring();
   g_ring_draining.clear(std::memory_order_release);
   return n != 0;
 }
@@ -1329,7 +1410,7 @@ void emit_health() {
       R"("health.dpa_cq":%llu,"health.dpa_copy_fail":%llu,"health.dpa_unbound":%llu,)"
       R"("health.walk_fault":%llu,"health.walk_guard":%d,)"
       R"("health.doorbell_qp":%llu,"health.doorbell_unbound":%llu,"health.doorbells":%llu,)"
-      R"("tool":"engine_hwts"}})"
+      R"("health.poll_dropped":%llu,"tool":"engine_hwts"}})"
       "\n",
       static_cast<unsigned long long>(s->next_id()),
       static_cast<long>(datacrumbs::client::self_pid()), static_cast<int>(tid()),
@@ -1356,7 +1437,8 @@ void emit_health() {
       datacrumbs::utils::doca_walk::installed() ? 1 : 0,
       static_cast<unsigned long long>(g_doorbell_qp.load()),
       static_cast<unsigned long long>(g_doorbell_unbound.load()),
-      static_cast<unsigned long long>(g_doorbells.load()));
+      static_cast<unsigned long long>(g_doorbells.load()),
+      static_cast<unsigned long long>(g_poll_dropped.load()));
   if (n > 0) s->write(line, static_cast<std::size_t>(n));
 }
 
@@ -1945,7 +2027,12 @@ int task_submit_wrap(void* task) {
   // One store, before the call: the ring walk runs later on another thread and cannot see when
   // this happened. Everything else this wrapper could do belongs off the submit path.
   g_last_submit_ns.store(mono_ns(), std::memory_order_relaxed);
-  return real(task);
+  const int r = real(task);
+  if (r == 0 && g_poll_stamps) {
+    ++tl_submits;
+    tl_armed = true;
+  }
+  return r;
 }
 
 /// The local-to-remote queue pair, as the ibverbs module's qp_connect records it. A completion
@@ -1985,7 +2072,16 @@ int obj_modify_wrap(void* obj, const void* in, size_t inlen, void* out, size_t o
 int pe_progress_wrap(void* pe) {
   auto real = reinterpret_cast<int (*)(void*)>(gotcha_get_wrappee(g_h_pe_progress));
   if (real == nullptr) return 0;
-  return real(pe);
+  if (!g_poll_stamps) return real(pe);
+  // The first entry after a submit ends the host work that runs beside the device; a return that
+  // handled an event ends the detection of a completion.
+  if (tl_armed) {
+    tl_armed = false;
+    poll_stamp(false);
+  }
+  const int r = real(pe);
+  if (r != 0) poll_stamp(true);
+  return r;
 }
 
 void datacrumbs::client::doca::init() {
@@ -1996,6 +2092,8 @@ void datacrumbs::client::doca::init() {
   // from more than one thread.
   datacrumbs::Singleton<EngineSink>::get_instance();
   init_agg_table();
+  g_poll_stamps = datacrumbs::ConfigurationManager::runtime().engine_poll_stamps_enabled &&
+                  capture_mode() == EngineCaptureMode::RECORDS;
   static gotcha_binding_t bindings[] = {
       {"mlx5dv_devx_umem_reg", reinterpret_cast<void*>(umem_reg_wrap), &g_h_umem_reg},
       {"mlx5dv_devx_umem_reg_ex", reinterpret_cast<void*>(umem_reg_ex_wrap), &g_h_umem_reg_ex},
